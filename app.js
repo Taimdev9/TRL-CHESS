@@ -1,5 +1,11 @@
 /* =========================================================
-   ChessPro v13 — app.js
+   TRLCHESS v13.1 — Complete app.js
+   ✨ Features:
+   - Web Worker engine (non-blocking AI)
+   - Firebase global leaderboard
+   - Cinematic capture animation (3D camera + fire)
+   - Full FIDE rules + puzzles + clocks
+   - Pass & Play with custom names
    ========================================================= */
 'use strict';
 
@@ -72,7 +78,7 @@ const PUZZLES = [
 /* ===== Utility ===== */
 function other(c) { return c === 'w' ? 'b' : 'w'; }
 
-/* ===== Instantiate Worker ===== */
+/* ===== Worker ===== */
 let engineWorker = null;
 let workerMsgId = 0;
 const workerCallbacks = new Map();
@@ -91,7 +97,7 @@ try {
   console.warn('Worker unavailable, using main-thread engine:', e);
 }
 
-/* ===== Main-thread engine (fallback + classification) ===== */
+/* ===== Main-thread engine ===== */
 function isAttacked(b, r, c, by) {
   const pr = by === 'w' ? r + 1 : r - 1;
   if (pr >= 0 && pr < 8) for (const dc of [-1, 1]) { const cc = c + dc; if (cc >= 0 && cc < 8) { const p = b[pr][cc]; if (p && p.c === by && p.t === 'p') return true; } }
@@ -253,8 +259,7 @@ function findBestMoveAsync(b, cast, ep, color, opts) {
     setTimeout(() => {
       if (workerCallbacks.has(id)) {
         workerCallbacks.delete(id);
-        try { resolve(findBestMoveSync(b, cast, ep, color, merged)); }
-        catch { resolve(null); }
+        try { resolve(findBestMoveSync(b, cast, ep, color, merged)); } catch (e) { resolve(null); }
       }
     }, timeoutMs);
   });
@@ -297,8 +302,9 @@ function toast(msg) {
   toastTimer = setTimeout(() => toastEl.classList.remove('show'), 1800);
 }
 
-/* ===== State ===== */
+/* ===== DOM ===== */
 const boardEl    = document.getElementById('board');
+const boardWrapEl = document.getElementById('boardWrap');
 const statusEl   = document.getElementById('status');
 const movesEl    = document.getElementById('moves');
 const capturesEl = document.getElementById('captures');
@@ -311,6 +317,7 @@ const evalBar    = document.getElementById('evalBar');
 const clockWEl   = document.getElementById('clockW');
 const clockBEl   = document.getElementById('clockB');
 
+/* ===== State ===== */
 let state;
 let gameMode = 'vs-ai';
 let playerColor = 'w';
@@ -321,6 +328,7 @@ let theme = 'classic';
 let soundOn = true;
 let bookEnabled = true;
 let classifyEnabled = true;
+let captureAnimEnabled = true;
 
 let history = [];
 let moveLog = [];
@@ -340,6 +348,7 @@ let clockRunning = false, clockLastTick = 0, clockActive = null, clockRAF = null
 let clockEnabled = true;
 
 let dragState = null;
+let gameSessionId = 0;
 
 let playerNames = {
   w: localStorage.getItem('chessName_w') || 'لاعب 1',
@@ -455,7 +464,7 @@ async function loadGlobalLeaderboard() {
   }
 }
 
-/* ===== Record Game Result ===== */
+/* ===== Record Result ===== */
 function recordGameResult(winnerColor, reason) {
   if (gameMode === 'watch' || gameMode === 'puzzles') return;
   const whiteName = gameMode === 'vs-ai' ? (playerColor === 'w' ? playerName : 'AI ' + DIFFICULTY[difficulty].elo) : playerNames.w;
@@ -501,6 +510,9 @@ function recordGameResult(winnerColor, reason) {
 
 /* ===== Init ===== */
 function initGame() {
+  if (pendingAnimCleanup) { const c = pendingAnimCleanup; pendingAnimCleanup = null; c(); }
+  gameSessionId++;
+
   const back = ['r','n','b','q','k','b','n','r'];
   const b = Array.from({ length: 8 }, () => Array(8).fill(null));
   for (let c = 0; c < 8; c++) {
@@ -534,7 +546,7 @@ function updatePlayerNames() {
   }
 }
 
-/* ===== Clocks ===== */
+/* ===== Clock ===== */
 function setupClock() {
   stopClock();
   const tc = TIME_CONTROLS[timeControlKey];
@@ -569,18 +581,208 @@ function handleTimeout(color) {
   playSound('end'); render();
 }
 
+/* ===== Capture Cinematic ===== */
+let pendingAnimCleanup = null;
+
+function playCaptureCinematic(mv, capturedOnTarget, sessionId) {
+  return new Promise((resolve) => {
+    const wrap = document.getElementById('boardWrap');
+    if (!wrap) { resolve(); return; }
+
+    const prefersReducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (prefersReducedMotion) { resolve(); return; }
+
+    const boardRect = boardEl.getBoundingClientRect();
+    const sqW = boardRect.width / 8;
+    const sqH = boardRect.height / 8;
+
+    const fromCol = flipped ? 7 - mv.c : mv.c;
+    const fromRow = flipped ? 7 - mv.r : mv.r;
+    const toCol   = flipped ? 7 - mv.cc : mv.cc;
+    const toRow   = flipped ? 7 - mv.rr : mv.rr;
+    const capRow  = mv.epCapture ? (flipped ? 7 - mv.r : mv.r) : toRow;
+    const capCol  = flipped ? 7 - mv.cc : mv.cc;
+
+    const focusX = ((fromCol + toCol) / 2 + 0.5) * sqW;
+    const focusY = ((fromRow + toRow) / 2 + 0.5) * sqH;
+    const zoomScale = boardRect.width < 400 ? 1.35 : 1.55;
+
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      wrap.style.transition = 'transform 0.3s cubic-bezier(0.4, 0, 0.2, 1)';
+      wrap.style.transformOrigin = '';
+      wrap.style.transform = '';
+      wrap.classList.remove('shaking');
+      document.querySelectorAll('.attacker-clone, .fire-particle, .impact-flash, .impact-glow').forEach(el => el.remove());
+      boardEl.querySelectorAll('.piece').forEach(el => { el.style.visibility = ''; });
+      pendingAnimCleanup = null;
+    };
+
+    pendingAnimCleanup = cleanup;
+
+    const aborted = () => {
+      if (sessionId !== gameSessionId) { cleanup(); resolve(); return true; }
+      return false;
+    };
+
+    // Phase 0: Zoom in
+    wrap.style.transition = 'transform 0.3s cubic-bezier(0.4, 0, 0.2, 1)';
+    wrap.style.transformOrigin = focusX + 'px ' + focusY + 'px';
+    wrap.style.transform = 'perspective(900px) rotateX(12deg) scale(' + zoomScale + ')';
+
+    setTimeout(() => {
+      if (aborted()) return;
+
+      const fromSqEl = boardEl.children[fromRow * 8 + fromCol];
+      const toSqEl = boardEl.children[toRow * 8 + toCol];
+      const capSqEl = boardEl.children[capRow * 8 + capCol];
+      if (!fromSqEl || !toSqEl) { cleanup(); resolve(); return; }
+
+      const fromRect = fromSqEl.getBoundingClientRect();
+      const toRect = toSqEl.getBoundingClientRect();
+      const capRect = capSqEl ? capSqEl.getBoundingClientRect() : toRect;
+
+      const fromCX = fromRect.left + fromRect.width / 2;
+      const fromCY = fromRect.top + fromRect.height / 2;
+      const toCX = toRect.left + toRect.width / 2;
+      const toCY = toRect.top + toRect.height / 2;
+      const capCX = capRect.left + capRect.width / 2;
+      const capCY = capRect.top + capRect.height / 2;
+
+      const fromPiece = fromSqEl.querySelector('.piece');
+      const capPiece = capSqEl ? capSqEl.querySelector('.piece') : null;
+
+      if (!fromPiece) { cleanup(); resolve(); return; }
+
+      // Create clone at from position
+      const clone = document.createElement('div');
+      clone.className = 'attacker-clone';
+      clone.innerHTML = fromPiece.outerHTML;
+      const size = Math.min(fromRect.width, fromRect.height) * 0.9;
+      clone.style.width = size + 'px';
+      clone.style.height = size + 'px';
+      clone.style.left = fromCX + 'px';
+      clone.style.top = fromCY + 'px';
+      clone.style.transform = 'translate(-50%, -50%)';
+      document.body.appendChild(clone);
+
+      fromPiece.style.visibility = 'hidden';
+      if (capPiece) capPiece.style.visibility = 'hidden';
+
+      // Phase 1: Lunge
+      setTimeout(() => {
+        if (aborted()) return;
+        clone.style.transition = 'transform 0.22s cubic-bezier(0.5, 0, 0.7, 1)';
+        const dx = (capCX - fromCX) * 0.85;
+        const dy = (capCY - fromCY) * 0.85;
+        clone.style.transform = 'translate(calc(-50% + ' + dx + 'px), calc(-50% + ' + dy + 'px)) scale(1.3) rotate(-5deg)';
+        clone.style.filter = 'drop-shadow(0 8px 18px rgba(255, 100, 0, 0.8))';
+      }, 40);
+
+      // Phase 2: Impact
+      setTimeout(() => {
+        if (aborted()) return;
+
+        wrap.classList.add('shaking');
+        setTimeout(() => wrap.classList.remove('shaking'), 450);
+
+        // Flash + glow
+        const flash = document.createElement('div');
+        flash.className = 'impact-flash';
+        flash.style.cssText = 'position:fixed;left:' + capCX + 'px;top:' + capCY + 'px;width:' + (capRect.width * 1.5) + 'px;height:' + (capRect.height * 1.5) + 'px;transform:translate(-50%,-50%);pointer-events:none;z-index:9999;';
+        document.body.appendChild(flash);
+
+        const glow = document.createElement('div');
+        glow.className = 'impact-glow';
+        glow.style.cssText = 'position:fixed;left:' + capCX + 'px;top:' + capCY + 'px;width:' + (capRect.width * 1.7) + 'px;height:' + (capRect.height * 1.7) + 'px;transform:translate(-50%,-50%);pointer-events:none;z-index:9998;';
+        document.body.appendChild(glow);
+
+        // Fire particles
+        for (let i = 0; i < 22; i++) {
+          const p = document.createElement('div');
+          p.className = 'fire-particle';
+          const angle = (i / 22) * Math.PI * 2 + (Math.random() - 0.5) * 0.6;
+          const dist = 40 + Math.random() * 70;
+          p.style.setProperty('--tx', (Math.cos(angle) * dist) + 'px');
+          p.style.setProperty('--ty', (Math.sin(angle) * dist) + 'px');
+          p.style.left = capCX + 'px';
+          p.style.top = capCY + 'px';
+          p.style.width = (22 + Math.random() * 16) + 'px';
+          p.style.height = p.style.width;
+          p.style.position = 'fixed';
+          p.style.animationDelay = (Math.random() * 0.1) + 's';
+          p.style.zIndex = '9999';
+          document.body.appendChild(p);
+        }
+
+        playSound('capture');
+        statusEl.textContent = '💥!';
+      }, 280);
+
+      // Phase 3: Slide to destination
+      setTimeout(() => {
+        if (aborted()) return;
+        clone.style.transition = 'transform 0.22s cubic-bezier(0.4, 0, 0.3, 1)';
+        const dx = toCX - fromCX;
+        const dy = toCY - fromCY;
+        clone.style.transform = 'translate(calc(-50% + ' + dx + 'px), calc(-50% + ' + dy + 'px)) scale(1) rotate(0deg)';
+        clone.style.filter = 'drop-shadow(0 4px 8px rgba(0,0,0,0.5))';
+      }, 520);
+
+      // Phase 4: Un-zoom
+      setTimeout(() => {
+        if (aborted()) return;
+        wrap.style.transition = 'transform 0.3s cubic-bezier(0.4, 0, 0.2, 1)';
+        wrap.style.transform = '';
+      }, 760);
+
+      // Phase 5: Cleanup
+      setTimeout(() => {
+        if (aborted()) return;
+        cleanup();
+        resolve();
+      }, 1080);
+    }, 310);
+  });
+}
+
 /* ===== Commit Move ===== */
-function commitMove(mv) {
+async function commitMove(mv) {
   if (gameOver) return;
+  const mySession = gameSessionId;
+
+  const capturedOnTarget = state.board[mv.rr][mv.cc];
+  const isCapture = !!capturedOnTarget || !!mv.epCapture;
+  const prefersReducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  if (isCapture && captureAnimEnabled && !prefersReducedMotion) {
+    busy = true;
+    statusEl.classList.add('thinking');
+    statusEl.textContent = '⚔️ ضربة قاضية!';
+    try {
+      await playCaptureCinematic(mv, capturedOnTarget, mySession);
+    } catch (e) {
+      console.warn('Capture animation error:', e);
+    }
+    if (mySession !== gameSessionId) return;
+    busy = false;
+  }
+
   const san = baseSAN(state.board, state.castling, state.ep, mv);
   const moverColor = state.turn;
   const captured = state.board[mv.rr][mv.cc];
   const ns = applyMove(state.board, state.castling, state.ep, mv);
+
   let actualCap = captured;
   if (mv.epCapture) actualCap = { t: 'p', c: other(moverColor) };
   if (actualCap) capturedBy[moverColor].push(actualCap.t);
+
   const wasPromo = !!mv.promo;
-  if (actualCap || state.board[mv.r][mv.c].t === 'p') halfmoveClock = 0; else halfmoveClock++;
+  if (actualCap || state.board[mv.r][mv.c].t === 'p') halfmoveClock = 0;
+  else halfmoveClock++;
+
   history.push({
     board: ns.board.map(r => r.slice()),
     castling: Object.assign({}, ns.castling), ep: ns.ep,
@@ -588,19 +790,29 @@ function commitMove(mv) {
     capturedBy: { w: capturedBy.w.slice(), b: capturedBy.b.slice() },
     halfmoveClock, clocks: { w: clocks.w, b: clocks.b }, moveThatLedHere: Object.assign({}, mv)
   });
+
   state = { board: ns.board, castling: ns.castling, ep: ns.ep, turn: other(state.turn) };
   lastMove = history[history.length - 1].lastMove;
   selected = null; hints = []; hintSquares = null; clearTimeout(hintTimer);
-  if (actualCap) playSound('capture'); else if (mv.castle) playSound('castle'); else if (wasPromo) playSound('promote'); else playSound('move');
+
+  if (actualCap && (!captureAnimEnabled || prefersReducedMotion)) playSound('capture');
+  else if (!actualCap) {
+    if (mv.castle) playSound('castle');
+    else if (wasPromo) playSound('promote');
+    else playSound('move');
+  }
+
   if (clockEnabled) {
     if (!clockRunning) startClock();
     else clocks[moverColor] += TIME_CONTROLS[timeControlKey].increment * 1000;
     clockActive = state.turn; clockLastTick = performance.now();
   }
+
   viewIndex = history.length - 1;
   afterMove(san);
 }
 
+/* ===== After Move ===== */
 function afterMove(san) {
   const moves = allLegalMoves(state.board, state.castling, state.ep, state.turn);
   const isCheck = inCheck(state.board, state.turn);
@@ -691,7 +903,7 @@ async function watchTick() {
   } catch (e) { busy = false; }
 }
 
-/* ===== SAN & Helpers ===== */
+/* ===== SAN & helpers ===== */
 function baseSAN(b, cast, ep, mv) {
   const p = b[mv.r][mv.c];
   if (mv.castle === 'K') return 'O-O';
@@ -751,7 +963,7 @@ function getBookMove(s) {
   return legalMovesFrom(s.board, s.castling, s.ep, r1, c1).find(m => m.rr === r2 && m.cc === c2 && (!promo || m.promo === promo)) || null;
 }
 
-/* ===== Classification (with mate detection) ===== */
+/* ===== Classification ===== */
 function classifyMoveAsync(mvIdx) {
   if (!classifyEnabled) return;
   if (mvIdx < 1 || mvIdx >= history.length) return;
@@ -797,7 +1009,7 @@ function classifyMoveAsync(mvIdx) {
   }, 60);
 }
 
-/* ===== SVG Factory ===== */
+/* ===== SVG ===== */
 function makePieceSVG(color, type) {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   svg.setAttribute('viewBox', '0 0 45 45'); svg.setAttribute('class', 'piece');
@@ -884,7 +1096,7 @@ function showPromotion(moves) {
   overlay.classList.remove('hidden');
 }
 
-/* ===== Undo, Hint, Navigation ===== */
+/* ===== Undo / Hint / Nav ===== */
 function undo() {
   if (busy || gameMode === 'watch' || gameMode === 'puzzles') return;
   if (history.length <= 1) return;
@@ -1053,6 +1265,8 @@ function openPuzzlesDialog() {
 }
 function startPuzzle(pz) {
   document.getElementById('puzzlesDialog').close();
+  if (pendingAnimCleanup) { const c = pendingAnimCleanup; pendingAnimCleanup = null; c(); }
+  gameSessionId++;
   gameMode = 'puzzles';
   puzzleState = Object.assign({ id: pz.id, moveIndex: 0 }, pz);
   stopClock(); clockEnabled = false; clockWEl.classList.add('hidden'); clockBEl.classList.add('hidden');
@@ -1081,6 +1295,8 @@ function toFEN(s) {
 }
 function fromFEN(fen) {
   try {
+    if (pendingAnimCleanup) { const c = pendingAnimCleanup; pendingAnimCleanup = null; c(); }
+    gameSessionId++;
     const parts = fen.trim().split(/\s+/); if (parts.length < 4) throw new Error('FEN غير صحيح');
     const pos = parts[0], turn = parts[1], castStr = parts[2], epStr = parts[3];
     const rows = pos.split('/'); if (rows.length !== 8) throw new Error('8 صفوف مطلوبة');
@@ -1116,7 +1332,7 @@ function generatePGN() {
   let body = '';
   for (let i = 0; i < moveLog.length; i += 2) { body += (i / 2 + 1) + '. ' + moveLog[i] + ' '; if (moveLog[i + 1]) body += moveLog[i + 1] + ' '; }
   const result = gameOver ? (finalMsg.includes('فزت') || finalMsg.includes('فاز') ? (finalMsg.includes('أنت فزت') ? (playerColor === 'w' ? '1-0' : '0-1') : (playerColor === 'w' ? '0-1' : '1-0')) : '1/2-1/2') : '*';
-  return '[Event "ChessPro"]\n[Site "ChessPro v13"]\n[Date "' + new Date().toISOString().slice(0, 10) + '"]\n[White "' + (playerNames.w || playerName) + '"]\n[Black "' + (playerNames.b || 'AI') + '"]\n[Result "' + result + '"]\n\n' + body + result;
+  return '[Event "TRLCHESS"]\n[Site "TRLCHESS v13.1"]\n[Date "' + new Date().toISOString().slice(0, 10) + '"]\n[White "' + (playerNames.w || playerName) + '"]\n[Black "' + (playerNames.b || 'AI') + '"]\n[Result "' + result + '"]\n\n' + body + result;
 }
 function buildShareUrl() {
   const data = { f: toFEN(state), mode: gameMode, pc: playerColor, d: difficulty };
@@ -1167,58 +1383,30 @@ document.getElementById('themeSeg').addEventListener('click', e => { const b = e
 document.getElementById('soundBtn').onclick = function() { soundOn = !soundOn; this.classList.toggle('active', soundOn); this.textContent = soundOn ? '🔊 صوت' : '🔇 صامت'; };
 document.getElementById('bookBtn').onclick = function() { bookEnabled = !bookEnabled; this.classList.toggle('active', bookEnabled); };
 document.getElementById('classifyBtn').onclick = function() { classifyEnabled = !classifyEnabled; this.classList.toggle('active', classifyEnabled); };
+document.getElementById('animBtn').onclick = function() {
+  captureAnimEnabled = !captureAnimEnabled;
+  this.classList.toggle('active', captureAnimEnabled);
+  toast(captureAnimEnabled ? '🔥 أنيميشن سينمائي مفعّل' : '⏸️ أنيميشن معطّل');
+};
 
-/* Names — with committed pattern (fix) */
+/* Names — committed pattern */
 const nameInput = document.getElementById('playerNameInput');
 let committedName = playerName;
 nameInput.value = committedName;
-nameInput.oninput = () => {
-  const v = nameInput.value.trim();
-  if (v) {
-    committedName = v;
-    playerName = v;
-    localStorage.setItem('chessName_main', v);
-    updatePlayerNames();
-    render();
-  }
-};
-nameInput.onblur = () => {
-  if (!nameInput.value.trim()) nameInput.value = committedName;
-};
+nameInput.oninput = () => { const v = nameInput.value.trim(); if (v) { committedName = v; playerName = v; localStorage.setItem('chessName_main', v); updatePlayerNames(); render(); } };
+nameInput.onblur = () => { if (!nameInput.value.trim()) nameInput.value = committedName; };
 
 const whiteNameInput = document.getElementById('whiteNameInput');
 let committedW = playerNames.w;
 whiteNameInput.value = committedW;
-whiteNameInput.oninput = () => {
-  const v = whiteNameInput.value.trim();
-  if (v) {
-    committedW = v;
-    playerNames.w = v;
-    localStorage.setItem('chessName_w', v);
-    updatePlayerNames();
-    render();
-  }
-};
-whiteNameInput.onblur = () => {
-  if (!whiteNameInput.value.trim()) whiteNameInput.value = committedW;
-};
+whiteNameInput.oninput = () => { const v = whiteNameInput.value.trim(); if (v) { committedW = v; playerNames.w = v; localStorage.setItem('chessName_w', v); updatePlayerNames(); render(); } };
+whiteNameInput.onblur = () => { if (!whiteNameInput.value.trim()) whiteNameInput.value = committedW; };
 
 const blackNameInput = document.getElementById('blackNameInput');
 let committedB = playerNames.b;
 blackNameInput.value = committedB;
-blackNameInput.oninput = () => {
-  const v = blackNameInput.value.trim();
-  if (v) {
-    committedB = v;
-    playerNames.b = v;
-    localStorage.setItem('chessName_b', v);
-    updatePlayerNames();
-    render();
-  }
-};
-blackNameInput.onblur = () => {
-  if (!blackNameInput.value.trim()) blackNameInput.value = committedB;
-};
+blackNameInput.oninput = () => { const v = blackNameInput.value.trim(); if (v) { committedB = v; playerNames.b = v; localStorage.setItem('chessName_b', v); updatePlayerNames(); render(); } };
+blackNameInput.onblur = () => { if (!blackNameInput.value.trim()) blackNameInput.value = committedB; };
 
 /* Leaderboard */
 document.getElementById('leaderBtn').onclick = () => { renderLeaderboard(); document.getElementById('leaderDialog').showModal(); };
